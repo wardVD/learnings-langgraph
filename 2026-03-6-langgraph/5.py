@@ -1,0 +1,94 @@
+from typing import Annotated
+
+from langchain_anthropic import ChatAnthropic
+from langchain_core.messages import ToolMessage
+from langchain_core.tools import tool
+from langgraph.graph import END, StateGraph
+from langgraph.graph.message import add_messages
+from pydantic import BaseModel, Field
+
+
+# 1. Define a tool
+@tool
+def multiply(a: int, b: int) -> int:
+    """Multiply two numbers."""
+    print(f"Tool called with: a={a}, b={b}")
+    return a * b
+
+
+@tool
+def get_capital(country: str) -> str:
+    """Get the capital of a country."""
+    capitals = {
+        "France": "Paris",
+        "Spain": "Madrid",
+        "Italy": "Rome",
+    }
+    print(f"Tool called with: country={country}")
+    return capitals.get(country, "Unknown")
+
+
+# 2. Bind the tool to the LLM
+llm = ChatAnthropic(model="claude-haiku-4-5-20251001")
+llm_with_tools = llm.bind_tools([multiply, get_capital])
+
+
+class State(BaseModel):
+    messages: Annotated[list, add_messages] = Field(default_factory=list)
+
+
+# 3. LLM node
+def call_llm(state: State) -> dict:
+    print(f"LLM called with messages: {[msg.content for msg in state.messages]}")
+    response = llm_with_tools.invoke(state.messages)
+    print(f"LLM response: {response}")
+    return {"messages": [response]}
+
+
+# 4. Tool execution node
+def run_tools(state: State) -> dict:
+    print(f"Running tools for message: {state.messages[-1].content}")
+    last_message = state.messages[-1]
+    results = []
+    for tool_call in last_message.tool_calls:
+        if tool_call["name"] == "multiply":
+            result = multiply.invoke(tool_call["args"])
+        elif tool_call["name"] == "get_capital":
+            result = get_capital.invoke(tool_call["args"])
+        print(f"Tool result: {result}")
+        results.append(ToolMessage(content=str(result), tool_call_id=tool_call["id"]))
+    return {"messages": results}
+
+
+# 5. Routing function
+def should_continue(state: State) -> str:
+    print(f"Routing decision based on message: {state.messages[-1].content}")
+    last_message = state.messages[-1]
+    if last_message.tool_calls:
+        return "run_tools"
+    return END
+
+
+# 6. Build the graph
+builder = StateGraph(State)
+builder.add_node("call_llm", call_llm)
+builder.add_node("run_tools", run_tools)
+
+builder.set_entry_point("call_llm")
+builder.add_conditional_edges("call_llm", should_continue)
+builder.add_edge("run_tools", "call_llm")  # loop back after tool use
+
+graph = builder.compile()
+
+result = graph.invoke(
+    {
+        "messages": [
+            ("human", "What is 6 multiplied by 7?"),
+            (
+                "human",
+                "What is the capital of France?",
+            ),
+        ]
+    }
+)
+print(result["messages"][-1].content)
